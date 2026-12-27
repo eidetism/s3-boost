@@ -69,21 +69,26 @@ load_conf() {
 	CLIENT_PROFILE=${CLIENT_PROFILE:-mobile}
 	if [ "$CLIENT_PROFILE" = desktop ]; then
 		CLIENT_XDRIVE_CONCURRENCY=${CLIENT_XDRIVE_CONCURRENCY:-16}
-		CLIENT_XDRIVE_SEGMENT_BYTES=${CLIENT_XDRIVE_SEGMENT_BYTES:-1048576}
+		CLIENT_XDRIVE_SEGMENT_BYTES=${CLIENT_XDRIVE_SEGMENT_BYTES:-524288}
 		CLIENT_MUX_CONCURRENCY=${CLIENT_MUX_CONCURRENCY:-8}
 		CLIENT_XMUX_MAX_CONNS=${CLIENT_XMUX_MAX_CONNS:-6}
+		CLIENT_XDRIVE_SESSIONS=${CLIENT_XDRIVE_SESSIONS:-2}
 	else
 		CLIENT_XDRIVE_CONCURRENCY=${CLIENT_XDRIVE_CONCURRENCY:-10}
-		CLIENT_XDRIVE_SEGMENT_BYTES=${CLIENT_XDRIVE_SEGMENT_BYTES:-524288}
+		CLIENT_XDRIVE_SEGMENT_BYTES=${CLIENT_XDRIVE_SEGMENT_BYTES:-131072}
 		CLIENT_MUX_CONCURRENCY=${CLIENT_MUX_CONCURRENCY:-16}
 		CLIENT_XMUX_MAX_CONNS=${CLIENT_XMUX_MAX_CONNS:-4}
+		CLIENT_XDRIVE_SESSIONS=${CLIENT_XDRIVE_SESSIONS:-1}
+	fi
+	if ! [[ "$CLIENT_XDRIVE_SESSIONS" =~ ^[1-4]$ ]]; then
+		CLIENT_XDRIVE_SESSIONS=1
 	fi
 	CLIENT_XDRIVE_POLL_MS=${CLIENT_XDRIVE_POLL_MS:-50}
 	CLIENT_XDRIVE_MAX_POLL_MS=${CLIENT_XDRIVE_MAX_POLL_MS:-150}
 	CLIENT_XDRIVE_EAGER_MS=${CLIENT_XDRIVE_EAGER_MS:-5000}
 	CLIENT_XDRIVE_FLUSH_MS=${CLIENT_XDRIVE_FLUSH_MS:-10}
 	CLIENT_XMUX_KEEPALIVE=${CLIENT_XMUX_KEEPALIVE:-30}
-	CLIENT_TLS_FINGERPRINT=${CLIENT_TLS_FINGERPRINT-chrome}
+	CLIENT_TLS_FINGERPRINT=${CLIENT_TLS_FINGERPRINT:-}
 	CLIENT_RU_DNS=${CLIENT_RU_DNS:-localhost}
 	S3_PATH_STYLE=${S3_PATH_STYLE:-true}
 	SUB_PUBLISH=${SUB_PUBLISH:-auto}
@@ -339,7 +344,18 @@ EOF
 }
 # маршрутизация
 client_routing() {
-	local s3_rule=""
+	local s3_rule="" balancers="" proxy_target='"outboundTag": "proxy"'
+	if [ "$CLIENT_XDRIVE_SESSIONS" -gt 1 ]; then
+		balancers='  "balancers": [
+    {
+      "tag": "proxy-bal",
+      "selector": ["proxy-"],
+      "strategy": {"type": "roundRobin"}
+    }
+  ],
+'
+		proxy_target='"balancerTag": "proxy-bal"'
+	fi
 	if [ "$XDRIVE_SERVICE" = s3 ]; then
 		local h
 		h=$(endpoint_host)
@@ -356,7 +372,7 @@ client_routing() {
 {
   "domainMatcher": "hybrid",
   "domainStrategy": "AsIs",
-  "rules": [
+${balancers}  "rules": [
 ${s3_rule}    {
       "type": "field",
       "network": "udp",
@@ -369,7 +385,7 @@ ${s3_rule}    {
         "domain:one.one",
         "domain:dns.google"
       ],
-      "outboundTag": "proxy"
+      ${proxy_target}
     },
     {
       "type": "field",
@@ -379,7 +395,7 @@ ${s3_rule}    {
         "8.8.8.8",
         "8.8.4.4"
       ],
-      "outboundTag": "proxy"
+      ${proxy_target}
     },
     {
       "type": "field",
@@ -678,7 +694,7 @@ ${s3_rule}    {
     {
       "type": "field",
       "network": "tcp,udp",
-      "outboundTag": "proxy"
+      ${proxy_target}
     }
   ]
 }
@@ -692,7 +708,7 @@ client_stream_settings() {
 		case "$S3_ENDPOINT" in
 			https://*)
 				if [ -n "$CLIENT_TLS_FINGERPRINT" ]; then
-					tls=$(printf ', "security": "tls", "tlsSettings": {"fingerprint": %s}' "$(json_str "$CLIENT_TLS_FINGERPRINT")")
+					tls=$(printf ', "security": "tls", "tlsSettings": {"fingerprint": %s, "alpn": ["http/1.1"]}' "$(json_str "$CLIENT_TLS_FINGERPRINT")")
 				fi
 				;;
 		esac
@@ -700,6 +716,38 @@ client_stream_settings() {
 	printf '{"network": "xdrive"%s, "xdriveSettings": {%s, "pollIntervalMs": %s, "maxPollIntervalMs": %s, "eagerWindowMs": %s, "flushIntervalMs": %s, "segmentBytes": %s, "concurrency": %s%s}}' \
 		"$tls" "$(storage_json)" "$CLIENT_XDRIVE_POLL_MS" "$CLIENT_XDRIVE_MAX_POLL_MS" "$CLIENT_XDRIVE_EAGER_MS" \
 		"$CLIENT_XDRIVE_FLUSH_MS" "$CLIENT_XDRIVE_SEGMENT_BYTES" "$CLIENT_XDRIVE_CONCURRENCY" "$xmux"
+}
+
+client_proxy_outbounds() {
+	local uuid=$1 addr stream i tag
+	addr=$(json_str "$(client_address)")
+	stream=$(client_stream_settings)
+	if [ "$CLIENT_XDRIVE_SESSIONS" -le 1 ]; then
+		cat <<EOF
+    {
+      "tag": "proxy",
+      "protocol": "vless",
+      "mux": {"enabled": true, "concurrency": $CLIENT_MUX_CONCURRENCY},
+      "settings": {"vnext": [{"address": $addr, "port": 443,
+        "users": [{"id": $(json_str "$uuid"), "encryption": $(json_str "$XDRIVE_ENCRYPTION")}]}]},
+      "streamSettings": $stream
+    },
+EOF
+		return
+	fi
+	for i in $(seq 1 "$CLIENT_XDRIVE_SESSIONS"); do
+		tag="proxy-$i"
+		cat <<EOF
+    {
+      "tag": "$tag",
+      "protocol": "vless",
+      "mux": {"enabled": true, "concurrency": $CLIENT_MUX_CONCURRENCY},
+      "settings": {"vnext": [{"address": $addr, "port": 443,
+        "users": [{"id": $(json_str "$uuid"), "encryption": $(json_str "$XDRIVE_ENCRYPTION")}]}]},
+      "streamSettings": $stream
+    },
+EOF
+	done
 }
 
 client_json() {
@@ -710,14 +758,7 @@ client_json() {
   "dns": $(client_dns),
   "inbounds": $(client_inbounds),
   "outbounds": [
-    {
-      "tag": "proxy",
-      "protocol": "vless",
-      "mux": {"enabled": true, "concurrency": $CLIENT_MUX_CONCURRENCY},
-      "settings": {"vnext": [{"address": $(json_str "$(client_address)"), "port": 443,
-        "users": [{"id": $(json_str "$2"), "encryption": $(json_str "$XDRIVE_ENCRYPTION")}]}]},
-      "streamSettings": $(client_stream_settings)
-    },
+$(client_proxy_outbounds "$2")
     {"tag": "direct", "protocol": "freedom", "streamSettings": {"sockopt": {"domainStrategy": "UseIPv4"}}},
     {"tag": "block", "protocol": "blackhole"},
     {"tag": "dns-out", "protocol": "dns"}

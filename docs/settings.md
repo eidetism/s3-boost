@@ -72,9 +72,11 @@ bash <(curl -fsSL https://github.com/MarselNet86/s3-boost/releases/latest/downlo
 | `XRAY_XDRIVE_MIN_SEGMENT_BYTES` | 262144 (256 КиБ) | стартовый размер сегмента при адаптивном разгоне до `XDRIVE_SEGMENT_BYTES`; `0` - фиксированный размер |
 | `XRAY_XDRIVE_S3_UNSIGNED_PAYLOAD` | `true` | `UNSIGNED-PAYLOAD` для HTTPS `PUT` (экономит CPU на SHA-256 сегментов) |
 | `XRAY_XDRIVE_S3_BATCH_DELETE` | `true` | пакетное удаление `POST ?delete` (`DeleteObjects`) для очисток и `discardLoop` |
-| `CLIENT_PROFILE` | `mobile` | профиль клиентской подписки Happ: `mobile` (безопасно для iOS 50 МБ RAM: `concurrency=10`, `mux=16`) или `desktop` (`concurrency=16`, `mux=8`, `segmentBytes=1MiB`) |
+| `CLIENT_PROFILE` | `mobile` | профиль клиентской подписки Happ: `mobile` (безопасно для iOS 50 МБ RAM: `concurrency=10`, `segmentBytes=128KiB`, `mux=16`, `sessions=1`) или `desktop` (`concurrency=16`, `segmentBytes=512KiB`, `mux=8`, `sessions=2`) |
 | `CLIENT_XDRIVE_CONCURRENCY`, `CLIENT_MUX_CONCURRENCY` | по профилю | ручное переопределение параллельности XDRIVE и лимита потоков в одной mux-сессии клиента |
-| `CLIENT_TLS_FINGERPRINT` | `chrome` | uTLS-отпечаток клиента к бакету S3; пустая строка отключает |
+| `CLIENT_XDRIVE_SEGMENT_BYTES` | по профилю | размер сегмента отдачи клиента (`c2s`); на iOS держите `131072` (128 КиБ), чтобы избежать OOM при пиковой отдаче |
+| `CLIENT_XDRIVE_SESSIONS` | `1` (`mobile`) / `2` (`desktop`) | число параллельных XDRIVE-аутбаундов через `roundRobin`-балансировщик (`1..4`); ускоряет многопоточные загрузки и браузинг |
+| `CLIENT_TLS_FINGERPRINT` | пусто | uTLS-отпечаток клиента к бакету S3; по умолчанию выключен (с `chrome` VK согласует HTTP/2, что режет скорость на официальном клиенте Xray v26.11.9) |
 | `CLIENT_RU_DNS` | `localhost` | DNS для `.ru`-доменов и S3-эндпоинта в подписке: `localhost` (системный DNS оператора, работает в строгих белых списках) или `yandex` (DoH `77.88.8.8`) |
 | `SUB_PUBLISH` | `auto` | `false` - не класть подписки в бакет |
 

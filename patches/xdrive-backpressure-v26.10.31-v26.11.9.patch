@@ -1,6 +1,6 @@
-diff --git i/transport/internet/xdrive/client.go w/transport/internet/xdrive/client.go
+diff --git c/transport/internet/xdrive/client.go w/transport/internet/xdrive/client.go
 index 9ce76e2..39eebec 100644
---- i/transport/internet/xdrive/client.go
+--- c/transport/internet/xdrive/client.go
 +++ w/transport/internet/xdrive/client.go
 @@ -9,6 +9,7 @@ import (
  	"runtime"
@@ -58,9 +58,9 @@ index 9ce76e2..39eebec 100644
  			},
  			secure: https,
  			stall:  stall,
-diff --git i/transport/internet/xdrive/s3.go w/transport/internet/xdrive/s3.go
+diff --git c/transport/internet/xdrive/s3.go w/transport/internet/xdrive/s3.go
 index 75017dc..a304720 100644
---- i/transport/internet/xdrive/s3.go
+--- c/transport/internet/xdrive/s3.go
 +++ w/transport/internet/xdrive/s3.go
 @@ -15,6 +15,7 @@ import (
  	"strconv"
@@ -286,7 +286,7 @@ index 75017dc..a304720 100644
 +	}
 +	return s.deleteKeys(ctx, keys)
  }
-diff --git i/transport/internet/xdrive/s3_boost.go w/transport/internet/xdrive/s3_boost.go
+diff --git c/transport/internet/xdrive/s3_boost.go w/transport/internet/xdrive/s3_boost.go
 new file mode 100644
 index 0000000..f5f575b
 --- /dev/null
@@ -607,7 +607,7 @@ index 0000000..f5f575b
 +	}
 +	return nil
 +}
-diff --git i/transport/internet/xdrive/s3_boost_test.go w/transport/internet/xdrive/s3_boost_test.go
+diff --git c/transport/internet/xdrive/s3_boost_test.go w/transport/internet/xdrive/s3_boost_test.go
 new file mode 100644
 index 0000000..b550624
 --- /dev/null
@@ -994,9 +994,9 @@ index 0000000..b550624
 +	wg.Wait()
 +	_ = gotls.VersionTLS13 // keep crypto/tls import check if needed
 +}
-diff --git i/transport/internet/xdrive/wal.go w/transport/internet/xdrive/wal.go
-index a05def4..c501351 100644
---- i/transport/internet/xdrive/wal.go
+diff --git c/transport/internet/xdrive/wal.go w/transport/internet/xdrive/wal.go
+index a05def4..9cc7cf8 100644
+--- c/transport/internet/xdrive/wal.go
 +++ w/transport/internet/xdrive/wal.go
 @@ -50,23 +50,37 @@ type walWriter struct {
  	wg  sync.WaitGroup
@@ -1156,7 +1156,7 @@ index a05def4..c501351 100644
  	w.mu.Unlock()
  
  	w.wg.Wait()
-@@ -209,21 +253,30 @@ type walReader struct {
+@@ -209,21 +253,32 @@ type walReader struct {
  	ch        chan []byte
  	discards  chan string
  	wake      chan struct{}
@@ -1165,6 +1165,7 @@ index a05def4..c501351 100644
 +	listedAt   time.Time
 +	probeOn    bool
 +	probeDepth int
++	probeReady map[int64][]byte
  
  	errMu sync.Mutex
  	err   error
@@ -1189,13 +1190,14 @@ index a05def4..c501351 100644
 +		wake:       make(chan struct{}, 1),
 +		probeOn:    probeOn,
 +		probeDepth: 1,
++		probeReady: make(map[int64][]byte),
 +	}
 +	if probeOn {
 +		r.listedAt = time.Now()
  	}
  	go r.run()
  	go r.discardLoop()
-@@ -292,7 +345,15 @@ func (r *walReader) run() {
+@@ -292,7 +347,15 @@ func (r *walReader) run() {
  }
  
  func (r *walReader) poll() (advanced, eof bool, err error) {
@@ -1212,7 +1214,15 @@ index a05def4..c501351 100644
  	if err != nil {
  		return false, false, err
  	}
-@@ -414,13 +475,42 @@ func (r *walReader) discardLoop() {
+@@ -352,6 +415,7 @@ func (r *walReader) poll() (advanced, eof bool, err error) {
+ 			case <-r.ctx.Done():
+ 				return advanced, true, nil
+ 			}
++			delete(r.probeReady, r.seq)
+ 			r.seq++
+ 			advanced = true
+ 			r.discard(r.prefix + "/" + batch[i].Name)
+@@ -414,13 +478,42 @@ func (r *walReader) discardLoop() {
  	var wg sync.WaitGroup
  	defer wg.Wait()
  
@@ -1256,7 +1266,7 @@ index a05def4..c501351 100644
  			wg.Add(1)
  			go func(name string) {
  				defer wg.Done()
-diff --git i/transport/internet/xdrive/wal_adaptive.go w/transport/internet/xdrive/wal_adaptive.go
+diff --git c/transport/internet/xdrive/wal_adaptive.go w/transport/internet/xdrive/wal_adaptive.go
 new file mode 100644
 index 0000000..245a320
 --- /dev/null
@@ -1308,18 +1318,20 @@ index 0000000..245a320
 +		a.curSeg = max(a.curSeg/2, a.minSeg)
 +	}
 +}
-diff --git i/transport/internet/xdrive/wal_boost_test.go w/transport/internet/xdrive/wal_boost_test.go
+diff --git c/transport/internet/xdrive/wal_boost_test.go w/transport/internet/xdrive/wal_boost_test.go
 new file mode 100644
-index 0000000..76807d3
+index 0000000..aedfd1c
 --- /dev/null
 +++ w/transport/internet/xdrive/wal_boost_test.go
-@@ -0,0 +1,414 @@
+@@ -0,0 +1,552 @@
 +package xdrive
 +
 +import (
 +	"bytes"
 +	"context"
 +	"fmt"
++	"io"
++	"strings"
 +	"sync"
 +	"sync/atomic"
 +	"testing"
@@ -1728,7 +1740,143 @@ index 0000000..76807d3
 +		t.Fatalf("cold-start TTFB %v was not faster than LIST latency %v", ttfb, storage.listDelay)
 +	}
 +}
-diff --git i/transport/internet/xdrive/wal_inflight_test.go w/transport/internet/xdrive/wal_inflight_test.go
++
++type probeAuditStorage struct {
++	*fullCapStorage
++	cancelledOnGet atomic.Int64
++	perKeyGetsMu   sync.Mutex
++	perKeyGets     map[string]int
++}
++
++func (s *probeAuditStorage) Get(ctx context.Context, name string) ([]byte, error) {
++	s.perKeyGetsMu.Lock()
++	if s.perKeyGets == nil {
++		s.perKeyGets = make(map[string]int)
++	}
++	s.perKeyGets[name]++
++	s.perKeyGetsMu.Unlock()
++
++	if strings.HasSuffix(name, "000000001.seg") || strings.HasSuffix(name, "000000002.seg") {
++		select {
++		case <-time.After(35 * time.Millisecond):
++		case <-ctx.Done():
++			s.cancelledOnGet.Add(1)
++			return nil, ctx.Err()
++		}
++	}
++	return s.fullCapStorage.Get(ctx, name)
++}
++
++func TestProbePreservesKeepAliveAndOutOfOrder(t *testing.T) {
++	withProbe(t, true, time.Hour)
++	base := newFullCapStorage(t)
++	storage := &probeAuditStorage{fullCapStorage: base}
++
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	// Seed segments 0, 2, 3 (leaving a temporary gap at 1 to simulate out-of-order upload).
++	data := pattern(4 * testSegment)
++	if err := storage.Put(ctx, objectName("ooo", 0, segSuffix), data[0:testSegment]); err != nil {
++		t.Fatal(err)
++	}
++	if err := storage.Put(ctx, objectName("ooo", 2, segSuffix), data[2*testSegment:3*testSegment]); err != nil {
++		t.Fatal(err)
++	}
++	if err := storage.Put(ctx, objectName("ooo", 3, segSuffix), data[3*testSegment:4*testSegment]); err != nil {
++		t.Fatal(err)
++	}
++
++	p := paramsFromConfig(&Config{
++		SegmentBytes:      testSegment,
++		FlushIntervalMs:   10,
++		PollIntervalMs:    15,
++		MaxPollIntervalMs: 50,
++		HoleTimeoutMs:     2000,
++		Concurrency:       4,
++	})
++	reader := newWALReader(ctx, storage, "ooo", p)
++
++	// Segment 0 arrives immediately; probe ramps depth and prefetches 1 (404) + 2 (hit).
++	first := readStream(t, reader, testSegment)
++	if !bytes.Equal(first, data[:testSegment]) {
++		t.Fatal("segment 0 mismatch")
++	}
++
++	// Let speculative GET for segment 2 finish while segment 1 is still 404.
++	time.Sleep(80 * time.Millisecond)
++
++	// Now segment 1 lands.
++	if err := storage.Put(ctx, objectName("ooo", 1, segSuffix), data[testSegment:2*testSegment]); err != nil {
++		t.Fatal(err)
++	}
++	rest := readStream(t, reader, 3*testSegment)
++	if !bytes.Equal(rest, data[testSegment:]) {
++		t.Fatal("segments 1..3 mismatch")
++	}
++
++	if n := storage.cancelledOnGet.Load(); n != 0 {
++		t.Fatalf("probe cancelled %d in-flight GETs on 404 (breaks HTTP/1.1 keep-alive)", n)
++	}
++	storage.perKeyGetsMu.Lock()
++	gets2 := storage.perKeyGets[objectName("ooo", 2, segSuffix)]
++	storage.perKeyGetsMu.Unlock()
++	if gets2 != 1 {
++		t.Fatalf("segment 2 was fetched %d times, want 1 (cached out-of-order)", gets2)
++	}
++}
++
++func TestProbeNoListDuringActiveStream(t *testing.T) {
++	withProbe(t, true, 80*time.Millisecond)
++	storage := newFullCapStorage(t)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	p := paramsFromConfig(&Config{
++		SegmentBytes:      testSegment,
++		FlushIntervalMs:   10,
++		PollIntervalMs:    15,
++		MaxPollIntervalMs: 40,
++		HoleTimeoutMs:     2000,
++		Concurrency:       4,
++	})
++	reader := newWALReader(ctx, storage, "active", p)
++
++	const count = 10
++	data := pattern(count * testSegment)
++	go func() {
++		for i := 0; i < count; i++ {
++			time.Sleep(30 * time.Millisecond)
++			_ = storage.Put(ctx, objectName("active", int64(i), segSuffix), data[i*testSegment:(i+1)*testSegment])
++		}
++	}()
++
++	got := readStream(t, reader, len(data))
++	if !bytes.Equal(got, data) {
++		t.Fatal("active stream data mismatch")
++	}
++	if n := storage.lists.Load() + storage.listAfters.Load(); n != 0 {
++		t.Fatalf("active stream ran %d LIST calls over 300ms (probeListEvery=80ms), want 0", n)
++	}
++
++	// Once idle, the end marker is still picked up by LIST after probeListEvery.
++	if err := storage.Put(ctx, objectName("active", count, endSuffix), nil); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case _, ok := <-reader.chunks():
++		if ok {
++			t.Fatal("unexpected data after end marker")
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("reader missed end marker after going idle")
++	}
++	if err := reader.Err(); err != io.EOF {
++		t.Fatalf("Err = %v, want EOF", err)
++	}
++}
++
+diff --git c/transport/internet/xdrive/wal_inflight_test.go w/transport/internet/xdrive/wal_inflight_test.go
 new file mode 100644
 index 0000000..0e380fe
 --- /dev/null
@@ -1917,7 +2065,7 @@ index 0000000..0e380fe
 +		}
 +	}
 +}
-diff --git i/transport/internet/xdrive/wal_orphan.go w/transport/internet/xdrive/wal_orphan.go
+diff --git c/transport/internet/xdrive/wal_orphan.go w/transport/internet/xdrive/wal_orphan.go
 new file mode 100644
 index 0000000..10d89c5
 --- /dev/null
@@ -2023,7 +2171,7 @@ index 0000000..10d89c5
 +	}
 +	return l.storage.Put(l.ctx, objectName(prefix, orphanFarSeq, errSuffix), nil)
 +}
-diff --git i/transport/internet/xdrive/wal_orphan_test.go w/transport/internet/xdrive/wal_orphan_test.go
+diff --git c/transport/internet/xdrive/wal_orphan_test.go w/transport/internet/xdrive/wal_orphan_test.go
 new file mode 100644
 index 0000000..39489f6
 --- /dev/null
@@ -2205,16 +2353,15 @@ index 0000000..39489f6
 +		t.Fatalf("marked while off: %s", got)
 +	}
 +}
-diff --git i/transport/internet/xdrive/wal_probe.go w/transport/internet/xdrive/wal_probe.go
+diff --git c/transport/internet/xdrive/wal_probe.go w/transport/internet/xdrive/wal_probe.go
 new file mode 100644
-index 0000000..abb5dd1
+index 0000000..e54685a
 --- /dev/null
 +++ w/transport/internet/xdrive/wal_probe.go
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,233 @@
 +package xdrive
 +
 +import (
-+	"context"
 +	"os"
 +	"strings"
 +	"sync"
@@ -2225,9 +2372,10 @@ index 0000000..abb5dd1
 +// listing takes several times longer than a read (VK Object Storage: 0.3-1.4 s
 +// against 0.2 s from Poland). The reader knows the name of the segment it waits
 +// for, so between listings it reads that name directly using a continuous
-+// sliding-window prefetch pipeline. A listing still runs every probeListEvery
-+// when idle or after an error: only a listing shows end and failure markers and
-+// segments past a hole. Peers need no change, the objects are the same.
++// sliding-window prefetch pipeline. A listing still runs after probeListEvery
++// of idle (no new segments) or after an error: only a listing shows end and
++// failure markers and segments past a hole. Peers need no change, the objects
++// are the same.
 +//
 +// Reads that find nothing are not free everywhere: Yandex and MWS bill every
 +// GET, 404 included. So by default only VK Object Storage probes;
@@ -2270,21 +2418,23 @@ index 0000000..abb5dd1
 +
 +// probe reads segments by name using a continuous sliding-window prefetch
 +// pipeline: r.seq is delivered to r.ch as soon as it completes, without waiting
-+// for speculative GETs ahead of it. Depth ramps up (AIMD) on consecutive hits
-+// and drops back to 1 when idle to avoid wasting 404 requests.
++// for speculative GETs ahead of it.
++//
++// In-flight GETs use r.ctx directly (never cancelled on 404) so HTTP/1.1
++// keep-alive TCP/TLS connections return cleanly to the pool instead of forcing
++// fresh handshakes. Segments that arrive out of order (common when a peer
++// uploads multiple segments in parallel) are kept in r.probeReady across polls
++// so they are not re-downloaded once the missing earlier segment lands.
 +func (r *walReader) probe() (advanced, eof bool, err error) {
 +	depth := max(r.probeDepth, 1)
 +	if depth > r.concurrency {
 +		depth = r.concurrency
 +	}
++	if r.probeReady == nil {
++		r.probeReady = make(map[int64][]byte)
++	}
 +
-+	probeCtx, cancel := context.WithCancel(r.ctx)
 +	var wg sync.WaitGroup
-+	defer func() {
-+		cancel()
-+		wg.Wait()
-+	}()
-+
 +	results := make(chan probeResult, r.concurrency)
 +	ready := make(map[int64]probeResult)
 +	nextLaunch := r.seq
@@ -2292,30 +2442,95 @@ index 0000000..abb5dd1
 +	missAt := int64(-1)
 +	hits := 0
 +
++	deliver := func(chunk []byte) bool {
++		select {
++		case r.ch <- chunk:
++		case <-r.ctx.Done():
++			return false
++		}
++		r.discard(objectName(r.prefix, r.seq, segSuffix))
++		r.seq++
++		advanced = true
++		hits++
++		r.listedAt = time.Now()
++		if depth < r.concurrency {
++			depth = min(depth*2, r.concurrency)
++		}
++		return true
++	}
++
++	drainCached := func() bool {
++		for {
++			chunk, ok := r.probeReady[r.seq]
++			if !ok {
++				return true
++			}
++			delete(r.probeReady, r.seq)
++			if !deliver(chunk) {
++				return false
++			}
++		}
++	}
++
 +	launch := func() {
++		if nextLaunch < r.seq {
++			nextLaunch = r.seq
++		}
 +		for inflight < r.concurrency && nextLaunch < r.seq+int64(depth) {
 +			if missAt >= 0 && nextLaunch >= missAt {
 +				return
 +			}
 +			seq := nextLaunch
 +			nextLaunch++
++			if _, cached := r.probeReady[seq]; cached {
++				continue
++			}
 +			inflight++
 +			wg.Add(1)
 +			go func(seq int64) {
 +				defer wg.Done()
-+				chunk, err := r.storage.Get(probeCtx, objectName(r.prefix, seq, segSuffix))
++				chunk, err := r.storage.Get(r.ctx, objectName(r.prefix, seq, segSuffix))
 +				select {
 +				case results <- probeResult{seq: seq, chunk: chunk, err: err}:
-+				case <-probeCtx.Done():
++				case <-r.ctx.Done():
 +				}
 +			}(seq)
 +		}
 +	}
 +
++	saveAhead := func() {
++		for seq, res := range ready {
++			if res.err == nil && seq > r.seq && len(r.probeReady) < r.concurrency {
++				r.probeReady[seq] = res.chunk
++			}
++		}
++	}
++
++	drainInflight := func() {
++		for inflight > 0 {
++			select {
++			case <-r.ctx.Done():
++				wg.Wait()
++				return
++			case res := <-results:
++				inflight--
++				if res.err == nil && res.seq > r.seq && len(r.probeReady) < r.concurrency {
++					r.probeReady[res.seq] = res.chunk
++				}
++			}
++		}
++		wg.Wait()
++	}
++
++	if !drainCached() {
++		return advanced, true, nil
++	}
 +	launch()
++
 +	for inflight > 0 {
 +		select {
 +		case <-r.ctx.Done():
++			wg.Wait()
 +			return advanced, true, nil
 +		case res := <-results:
 +			inflight--
@@ -2328,6 +2543,10 @@ index 0000000..abb5dd1
 +		}
 +
 +		for {
++			if !drainCached() {
++				drainInflight()
++				return advanced, true, nil
++			}
 +			res, ok := ready[r.seq]
 +			if !ok {
 +				break
@@ -2335,41 +2554,45 @@ index 0000000..abb5dd1
 +			delete(ready, r.seq)
 +			switch res.err {
 +			case nil:
-+				select {
-+				case r.ch <- res.chunk:
-+				case <-r.ctx.Done():
++				if !deliver(res.chunk) {
++					drainInflight()
 +					return advanced, true, nil
 +				}
-+				r.discard(objectName(r.prefix, r.seq, segSuffix))
-+				r.seq++
-+				advanced = true
-+				hits++
-+				if depth < r.concurrency {
-+					depth = min(depth*2, r.concurrency)
++				if !drainCached() {
++					drainInflight()
++					return advanced, true, nil
 +				}
 +				launch()
 +			case errNotFound:
-+				if hits == 0 {
-+					r.probeDepth = 1
++				saveAhead()
++				drainInflight()
++				if hits > 0 {
++					r.probeDepth = min(max(depth/2, 2), r.concurrency)
++				} else if len(r.probeReady) > 0 {
++					r.probeDepth = min(max(len(r.probeReady)+1, 2), r.concurrency)
 +				} else {
-+					r.probeDepth = max(depth/2, 1)
++					r.probeDepth = 1
 +				}
 +				return advanced, false, nil
 +			default:
++				saveAhead()
++				drainInflight()
 +				r.probeDepth = 1
 +				r.listedAt = time.Time{}
 +				return advanced, false, nil
 +			}
 +		}
 +	}
-+	if hits == 0 {
++	saveAhead()
++	wg.Wait()
++	if hits == 0 && len(r.probeReady) == 0 {
 +		r.probeDepth = 1
 +	} else {
-+		r.probeDepth = depth
++		r.probeDepth = max(depth, 1)
 +	}
 +	return advanced, false, nil
 +}
-diff --git i/transport/internet/xdrive/wal_probe_test.go w/transport/internet/xdrive/wal_probe_test.go
+diff --git c/transport/internet/xdrive/wal_probe_test.go w/transport/internet/xdrive/wal_probe_test.go
 new file mode 100644
 index 0000000..eef5aaa
 --- /dev/null
@@ -2501,7 +2724,7 @@ index 0000000..eef5aaa
 +		t.Fatalf("the reader listed %d times with probing off", n)
 +	}
 +}
-diff --git i/transport/internet/xdrive/wal_window.go w/transport/internet/xdrive/wal_window.go
+diff --git c/transport/internet/xdrive/wal_window.go w/transport/internet/xdrive/wal_window.go
 new file mode 100644
 index 0000000..d74a930
 --- /dev/null
@@ -2943,7 +3166,7 @@ index 0000000..d74a930
 +	w.cond.Broadcast()
 +	w.mu.Unlock()
 +}
-diff --git i/transport/internet/xdrive/wal_window_test.go w/transport/internet/xdrive/wal_window_test.go
+diff --git c/transport/internet/xdrive/wal_window_test.go w/transport/internet/xdrive/wal_window_test.go
 new file mode 100644
 index 0000000..0120a4f
 --- /dev/null
@@ -3269,9 +3492,9 @@ index 0000000..0120a4f
 +	}
 +	writer.Close()
 +}
-diff --git i/transport/internet/xdrive/xdrive.go w/transport/internet/xdrive/xdrive.go
+diff --git c/transport/internet/xdrive/xdrive.go w/transport/internet/xdrive/xdrive.go
 index f184c43..14538a1 100644
---- i/transport/internet/xdrive/xdrive.go
+--- c/transport/internet/xdrive/xdrive.go
 +++ w/transport/internet/xdrive/xdrive.go
 @@ -319,6 +319,7 @@ func Serve(ctx context.Context, address net.Address, port net.Port, streamSettin
  
