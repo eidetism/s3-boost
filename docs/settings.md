@@ -76,6 +76,8 @@ bash <(curl -fsSL https://github.com/MarselNet86/s3-boost/releases/latest/downlo
 | `CLIENT_XDRIVE_CONCURRENCY`, `CLIENT_MUX_CONCURRENCY` | по профилю | ручное переопределение параллельности XDRIVE и лимита потоков в одной mux-сессии клиента |
 | `CLIENT_XDRIVE_SEGMENT_BYTES` | по профилю | размер сегмента отдачи клиента (`c2s`); на iOS держите `131072` (128 КиБ), чтобы избежать OOM при пиковой отдаче |
 | `CLIENT_XDRIVE_SESSIONS` | `1` (`mobile`) / `2` (`desktop`) | число параллельных XDRIVE-аутбаундов через `roundRobin`-балансировщик (`1..4`); ускоряет многопоточные загрузки и браузинг |
+| `CLIENT_BUFFER_SIZE_KB` | `64` (`mobile`) / `512` (`desktop`) | лимит локального буфера на соединение в КиБ (`policy.levels.8.bufferSize`); на iOS ограничивает пиковое потребление RAM на отдаче |
+| `CLIENT_LITE_ROUTING` | `true` (`mobile`) / `false` (`desktop`) | не загружать тяжелые базы `geoip.dat`/`geosite.dat` в RAM клиента (экономит 12-20 МБ на iOS, оставляя явные `.ru`/`.рф`, банки и приватные подсети) |
 | `CLIENT_TLS_FINGERPRINT` | пусто | uTLS-отпечаток клиента к бакету S3; по умолчанию выключен (с `chrome` VK согласует HTTP/2, что режет скорость на официальном клиенте Xray v26.11.9) |
 | `CLIENT_RU_DNS` | `localhost` | DNS для `.ru`-доменов и S3-эндпоинта в подписке: `localhost` (системный DNS оператора, работает в строгих белых списках) или `yandex` (DoH `77.88.8.8`) |
 | `SUB_PUBLISH` | `auto` | `false` - не класть подписки в бакет |

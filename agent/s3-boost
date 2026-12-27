@@ -71,14 +71,22 @@ load_conf() {
 		CLIENT_XDRIVE_CONCURRENCY=${CLIENT_XDRIVE_CONCURRENCY:-16}
 		CLIENT_XDRIVE_SEGMENT_BYTES=${CLIENT_XDRIVE_SEGMENT_BYTES:-524288}
 		CLIENT_MUX_CONCURRENCY=${CLIENT_MUX_CONCURRENCY:-8}
-		CLIENT_XMUX_MAX_CONNS=${CLIENT_XMUX_MAX_CONNS:-6}
 		CLIENT_XDRIVE_SESSIONS=${CLIENT_XDRIVE_SESSIONS:-2}
+		CLIENT_XMUX_MAX_CONNS=${CLIENT_XMUX_MAX_CONNS:-6}
+		CLIENT_BUFFER_SIZE_KB=${CLIENT_BUFFER_SIZE_KB:-512}
+		CLIENT_LITE_ROUTING=${CLIENT_LITE_ROUTING:-false}
 	else
 		CLIENT_XDRIVE_CONCURRENCY=${CLIENT_XDRIVE_CONCURRENCY:-10}
 		CLIENT_XDRIVE_SEGMENT_BYTES=${CLIENT_XDRIVE_SEGMENT_BYTES:-131072}
 		CLIENT_MUX_CONCURRENCY=${CLIENT_MUX_CONCURRENCY:-16}
-		CLIENT_XMUX_MAX_CONNS=${CLIENT_XMUX_MAX_CONNS:-4}
 		CLIENT_XDRIVE_SESSIONS=${CLIENT_XDRIVE_SESSIONS:-1}
+		if [ "$CLIENT_XDRIVE_SESSIONS" -ge 2 ] 2>/dev/null; then
+			CLIENT_XMUX_MAX_CONNS=${CLIENT_XMUX_MAX_CONNS:-2}
+		else
+			CLIENT_XMUX_MAX_CONNS=${CLIENT_XMUX_MAX_CONNS:-4}
+		fi
+		CLIENT_BUFFER_SIZE_KB=${CLIENT_BUFFER_SIZE_KB:-64}
+		CLIENT_LITE_ROUTING=${CLIENT_LITE_ROUTING:-true}
 	fi
 	if ! [[ "$CLIENT_XDRIVE_SESSIONS" =~ ^[1-4]$ ]]; then
 		CLIENT_XDRIVE_SESSIONS=1
@@ -228,7 +236,7 @@ client_address() {
 # DNS: зарубежные DoH через XDRIVE; российские домены и хост S3 напрямую через системный DNS
 # оператора (localhost, работает в строгих белых списках) или DoH Яндекса (CLIENT_RU_DNS=yandex)
 client_dns() {
-	local ru_dns="localhost" s3_domain_entry=""
+	local ru_dns="localhost" s3_domain_entry="" geo_ru="" geo_priv=""
 	if [ "$CLIENT_RU_DNS" = yandex ]; then
 		ru_dns="https://common.dot.dns.yandex.net/dns-query"
 	fi
@@ -237,6 +245,12 @@ client_dns() {
 		h=$(endpoint_host)
 		s3_domain_entry="
         $(json_str "domain:${h%:*}"),"
+	fi
+	if [ "$CLIENT_LITE_ROUTING" != true ]; then
+		geo_ru='
+        "geosite:category-ru",'
+		geo_priv=',
+        "geosite:private"'
 	fi
 	cat <<EOF
 {
@@ -261,14 +275,12 @@ client_dns() {
     "https://dns.google/dns-query",
     {
       "address": $(json_str "$ru_dns"),
-      "domains": [${s3_domain_entry}
-        "geosite:category-ru",
+      "domains": [${s3_domain_entry}${geo_ru}
         "regexp:\\\\.ru$",
         "regexp:\\\\.su$",
         "regexp:\\\\.xn--p1ai$",
         "regexp:\\\\.xn--p1acf$",
-        "regexp:\\\\.xn--p1ag$",
-        "geosite:private"
+        "regexp:\\\\.xn--p1ag$"${geo_priv}
       ]
     }
   ],
@@ -323,12 +335,13 @@ client_inbounds() {
 ]
 EOF
 }
-# политика: тайм-ауты с запасом на задержку XDRIVE
+# политика: тайм-ауты с запасом на задержку XDRIVE и ограничение буфера для iOS RAM
 client_policy() {
-	cat <<'EOF'
+	cat <<EOF
 {
   "levels": {
     "8": {
+      "bufferSize": $CLIENT_BUFFER_SIZE_KB,
       "connIdle": 300,
       "handshake": 8,
       "uplinkOnly": 5,
@@ -344,7 +357,33 @@ EOF
 }
 # маршрутизация
 client_routing() {
-	local s3_rule="" balancers="" proxy_target='"outboundTag": "proxy"'
+	local s3_rule="" balancers="" proxy_target='"outboundTag": "proxy"' geo_ru_domain="" geo_extra_rules=""
+	if [ "$CLIENT_LITE_ROUTING" != true ]; then
+		geo_ru_domain='
+        "geosite:category-ru",'
+		geo_extra_rules='    {
+      "type": "field",
+      "ip": [
+        "geoip:private"
+      ],
+      "outboundTag": "direct"
+    },
+    {
+      "type": "field",
+      "domain": [
+        "geosite:private"
+      ],
+      "outboundTag": "direct"
+    },
+    {
+      "type": "field",
+      "ip": [
+        "geoip:ru"
+      ],
+      "outboundTag": "direct"
+    },
+'
+	fi
 	if [ "$CLIENT_XDRIVE_SESSIONS" -gt 1 ]; then
 		balancers='  "balancers": [
     {
@@ -655,8 +694,7 @@ ${s3_rule}    {
     {
       "type": "field",
       "domain": [
-        "avito.st",
-        "geosite:category-ru",
+        "avito.st",${geo_ru_domain}
         "regexp:.*\\\\.ru$",
         "regexp:.*\\\\.xn--p1ai$",
         "regexp:.*\\\\.xn--p1acf$",
@@ -664,28 +702,7 @@ ${s3_rule}    {
       ],
       "outboundTag": "direct"
     },
-    {
-      "type": "field",
-      "ip": [
-        "geoip:private"
-      ],
-      "outboundTag": "direct"
-    },
-    {
-      "type": "field",
-      "domain": [
-        "geosite:private"
-      ],
-      "outboundTag": "direct"
-    },
-    {
-      "type": "field",
-      "ip": [
-        "geoip:ru"
-      ],
-      "outboundTag": "direct"
-    },
-    {
+${geo_extra_rules}    {
       "type": "field",
       "network": "udp",
       "port": "443",
