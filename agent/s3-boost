@@ -62,6 +62,29 @@ load_conf() {
 	XDRIVE_CONCURRENCY=${XDRIVE_CONCURRENCY:-16}
 	# окно патча: сколько сервер держит в бакете непрочитанным, ограничивает скорость
 	XRAY_XDRIVE_WINDOW_BYTES=${XRAY_XDRIVE_WINDOW_BYTES:-33554432}
+	XRAY_XDRIVE_S3_LANES=${XRAY_XDRIVE_S3_LANES:-4}
+	XRAY_XDRIVE_MIN_SEGMENT_BYTES=${XRAY_XDRIVE_MIN_SEGMENT_BYTES:-262144}
+	XRAY_XDRIVE_NOACK_SECONDS=${XRAY_XDRIVE_NOACK_SECONDS:-5}
+	# профиль клиентского конфига Happ: mobile (безопасно для 50 МБ RAM iOS) или desktop
+	CLIENT_PROFILE=${CLIENT_PROFILE:-mobile}
+	if [ "$CLIENT_PROFILE" = desktop ]; then
+		CLIENT_XDRIVE_CONCURRENCY=${CLIENT_XDRIVE_CONCURRENCY:-16}
+		CLIENT_XDRIVE_SEGMENT_BYTES=${CLIENT_XDRIVE_SEGMENT_BYTES:-1048576}
+		CLIENT_MUX_CONCURRENCY=${CLIENT_MUX_CONCURRENCY:-8}
+		CLIENT_XMUX_MAX_CONNS=${CLIENT_XMUX_MAX_CONNS:-6}
+	else
+		CLIENT_XDRIVE_CONCURRENCY=${CLIENT_XDRIVE_CONCURRENCY:-10}
+		CLIENT_XDRIVE_SEGMENT_BYTES=${CLIENT_XDRIVE_SEGMENT_BYTES:-524288}
+		CLIENT_MUX_CONCURRENCY=${CLIENT_MUX_CONCURRENCY:-16}
+		CLIENT_XMUX_MAX_CONNS=${CLIENT_XMUX_MAX_CONNS:-4}
+	fi
+	CLIENT_XDRIVE_POLL_MS=${CLIENT_XDRIVE_POLL_MS:-50}
+	CLIENT_XDRIVE_MAX_POLL_MS=${CLIENT_XDRIVE_MAX_POLL_MS:-150}
+	CLIENT_XDRIVE_EAGER_MS=${CLIENT_XDRIVE_EAGER_MS:-5000}
+	CLIENT_XDRIVE_FLUSH_MS=${CLIENT_XDRIVE_FLUSH_MS:-10}
+	CLIENT_XMUX_KEEPALIVE=${CLIENT_XMUX_KEEPALIVE:-30}
+	CLIENT_TLS_FINGERPRINT=${CLIENT_TLS_FINGERPRINT-chrome}
+	CLIENT_RU_DNS=${CLIENT_RU_DNS:-localhost}
 	S3_PATH_STYLE=${S3_PATH_STYLE:-true}
 	SUB_PUBLISH=${SUB_PUBLISH:-auto}
 	SUB_PREFIX=${SUB_PREFIX:-s3boost-sub}
@@ -119,6 +142,17 @@ valid_name() {
 
 # --- сервер --------------------------------------------------------------------
 
+server_xdrive_json() {
+	if [ "$XDRIVE_SERVICE" = s3 ]; then
+		printf '%s, "pollIntervalMs": %s, "maxPollIntervalMs": %s, "flushIntervalMs": %s, "segmentBytes": %s, "concurrency": %s, "xmux": {"maxConnections": %s, "hKeepAlivePeriod": %s}' \
+			"$(storage_json)" "$XDRIVE_POLL_MS" "$XDRIVE_MAX_POLL_MS" "$XDRIVE_FLUSH_MS" "$XDRIVE_SEGMENT_BYTES" "$XDRIVE_CONCURRENCY" \
+			"$XRAY_XDRIVE_S3_LANES" "$CLIENT_XMUX_KEEPALIVE"
+	else
+		printf '%s, "pollIntervalMs": %s, "maxPollIntervalMs": %s, "flushIntervalMs": %s, "segmentBytes": %s, "concurrency": %s' \
+			"$(storage_json)" "$XDRIVE_POLL_MS" "$XDRIVE_MAX_POLL_MS" "$XDRIVE_FLUSH_MS" "$XDRIVE_SEGMENT_BYTES" "$XDRIVE_CONCURRENCY"
+	fi
+}
+
 server_json() {
 	cat <<EOF
 {
@@ -136,8 +170,7 @@ server_json() {
       "settings": {"clients": [$(clients_json)], "decryption": $(json_str "$XDRIVE_DECRYPTION")},
       "streamSettings": {
         "network": "xdrive",
-        "xdriveSettings": {$(storage_json), "pollIntervalMs": $XDRIVE_POLL_MS, "maxPollIntervalMs": $XDRIVE_MAX_POLL_MS,
-          "flushIntervalMs": $XDRIVE_FLUSH_MS, "segmentBytes": $XDRIVE_SEGMENT_BYTES, "concurrency": $XDRIVE_CONCURRENCY}
+        "xdriveSettings": {$(server_xdrive_json)}
       }
     }
   ],
@@ -187,9 +220,20 @@ client_address() {
 # AsIs и routeOnly: true вместо IPIfNonMatch и routeOnly: false: правила по IP смотрят на адрес,
 # который телефон уже знает, а не спрашивают DNS заново. Каждый такой запрос шёл бы через бакет
 # (около секунды на каждый новый домен), и YouTube с десятками адресов googlevideo грузился медленно.
-# DNS: зарубежные DoH через XDRIVE, российские домены через DoH Яндекса напрямую
+# DNS: зарубежные DoH через XDRIVE; российские домены и хост S3 напрямую через системный DNS
+# оператора (localhost, работает в строгих белых списках) или DoH Яндекса (CLIENT_RU_DNS=yandex)
 client_dns() {
-	cat <<'EOF'
+	local ru_dns="localhost" s3_domain_entry=""
+	if [ "$CLIENT_RU_DNS" = yandex ]; then
+		ru_dns="https://common.dot.dns.yandex.net/dns-query"
+	fi
+	if [ "$XDRIVE_SERVICE" = s3 ]; then
+		local h
+		h=$(endpoint_host)
+		s3_domain_entry="
+        $(json_str "domain:${h%:*}"),"
+	fi
+	cat <<EOF
 {
   "hosts": {
     "common.dot.dns.yandex.net": [
@@ -211,14 +255,14 @@ client_dns() {
     "https://one.one.one.one/dns-query",
     "https://dns.google/dns-query",
     {
-      "address": "https://common.dot.dns.yandex.net/dns-query",
-      "domains": [
+      "address": $(json_str "$ru_dns"),
+      "domains": [${s3_domain_entry}
         "geosite:category-ru",
-        "regexp:\\.ru$",
-        "regexp:\\.su$",
-        "regexp:\\.xn--p1ai$",
-        "regexp:\\.xn--p1acf$",
-        "regexp:\\.xn--p1ag$",
+        "regexp:\\\\.ru$",
+        "regexp:\\\\.su$",
+        "regexp:\\\\.xn--p1ai$",
+        "regexp:\\\\.xn--p1acf$",
+        "regexp:\\\\.xn--p1ag$",
         "geosite:private"
       ]
     }
@@ -281,7 +325,7 @@ client_policy() {
   "levels": {
     "8": {
       "connIdle": 300,
-      "handshake": 4,
+      "handshake": 8,
       "uplinkOnly": 5,
       "downlinkOnly": 10
     }
@@ -295,12 +339,25 @@ EOF
 }
 # маршрутизация
 client_routing() {
-	cat <<'EOF'
+	local s3_rule=""
+	if [ "$XDRIVE_SERVICE" = s3 ]; then
+		local h
+		h=$(endpoint_host)
+		s3_rule="    {
+      \"type\": \"field\",
+      \"domain\": [
+        $(json_str "domain:${h%:*}")
+      ],
+      \"outboundTag\": \"direct\"
+    },
+"
+	fi
+	cat <<EOF
 {
   "domainMatcher": "hybrid",
   "domainStrategy": "AsIs",
   "rules": [
-    {
+${s3_rule}    {
       "type": "field",
       "network": "udp",
       "port": "53",
@@ -354,19 +411,12 @@ client_routing() {
       "type": "field",
       "domain": [
         "domain:t-bank-app.ru",
-        "domain:*.t-bank-app.ru",
         "domain:tbank.ru",
-        "domain:*.tbank.ru",
         "domain:tinkoff.ru",
-        "domain:*.tinkoff.ru",
         "domain:sberbank.ru",
-        "domain:*.sberbank.ru",
         "domain:vtb.ru",
-        "domain:*.vtb.ru",
         "domain:otpbank.ru",
-        "domain:*.otpbank.ru",
-        "domain:alfabank.ru",
-        "domain:*.alfabank.ru"
+        "domain:alfabank.ru"
       ],
       "outboundTag": "direct"
     },
@@ -591,10 +641,10 @@ client_routing() {
       "domain": [
         "avito.st",
         "geosite:category-ru",
-        "regexp:.*\\.ru$",
-        "regexp:.*\\.xn--p1ai$",
-        "regexp:.*\\.xn--p1acf$",
-        "regexp:.*\\.xn--p1ag$"
+        "regexp:.*\\\\.ru$",
+        "regexp:.*\\\\.xn--p1ai$",
+        "regexp:.*\\\\.xn--p1acf$",
+        "regexp:.*\\\\.xn--p1ag$"
       ],
       "outboundTag": "direct"
     },
@@ -635,6 +685,23 @@ client_routing() {
 EOF
 }
 
+client_stream_settings() {
+	local tls="" xmux=""
+	if [ "$XDRIVE_SERVICE" = s3 ]; then
+		xmux=$(printf ', "xmux": {"maxConnections": %s, "hKeepAlivePeriod": %s}' "$CLIENT_XMUX_MAX_CONNS" "$CLIENT_XMUX_KEEPALIVE")
+		case "$S3_ENDPOINT" in
+			https://*)
+				if [ -n "$CLIENT_TLS_FINGERPRINT" ]; then
+					tls=$(printf ', "security": "tls", "tlsSettings": {"fingerprint": %s}' "$(json_str "$CLIENT_TLS_FINGERPRINT")")
+				fi
+				;;
+		esac
+	fi
+	printf '{"network": "xdrive"%s, "xdriveSettings": {%s, "pollIntervalMs": %s, "maxPollIntervalMs": %s, "eagerWindowMs": %s, "flushIntervalMs": %s, "segmentBytes": %s, "concurrency": %s%s}}' \
+		"$tls" "$(storage_json)" "$CLIENT_XDRIVE_POLL_MS" "$CLIENT_XDRIVE_MAX_POLL_MS" "$CLIENT_XDRIVE_EAGER_MS" \
+		"$CLIENT_XDRIVE_FLUSH_MS" "$CLIENT_XDRIVE_SEGMENT_BYTES" "$CLIENT_XDRIVE_CONCURRENCY" "$xmux"
+}
+
 client_json() {
 	cat <<EOF
 [{
@@ -646,10 +713,10 @@ client_json() {
     {
       "tag": "proxy",
       "protocol": "vless",
-      "mux": {"enabled": true, "concurrency": 128},
+      "mux": {"enabled": true, "concurrency": $CLIENT_MUX_CONCURRENCY},
       "settings": {"vnext": [{"address": $(json_str "$(client_address)"), "port": 443,
         "users": [{"id": $(json_str "$2"), "encryption": $(json_str "$XDRIVE_ENCRYPTION")}]}]},
-      "streamSettings": {"network": "xdrive", "xdriveSettings": {$(storage_json)}}
+      "streamSettings": $(client_stream_settings)
     },
     {"tag": "direct", "protocol": "freedom", "streamSettings": {"sockopt": {"domainStrategy": "UseIPv4"}}},
     {"tag": "block", "protocol": "blackhole"},

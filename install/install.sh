@@ -14,7 +14,7 @@
 # или из файла: S3BOOST_BINARY=/путь/xray-v26.11.9-s3boost-linux-amd64
 set -euo pipefail
 
-REPO=${S3BOOST_REPO:-MarselNet86/s3-boost}
+REPO=${S3BOOST_REPO:-eidetism/s3-boost}
 RELEASE=${S3BOOST_RELEASE:-latest}
 XRAY_VERSION=${S3BOOST_XRAY_VERSION:-v26.11.9}
 PREFIX=/opt/s3-boost
@@ -241,11 +241,15 @@ write_conf() {
 		quote XDRIVE_ENCRYPTION "$XDRIVE_ENCRYPTION"
 		echo "# подписка пользователя публичным объектом в бакете: auto или false"
 		quote SUB_PUBLISH "${SUB_PUBLISH:-auto}"
-		echo "# скорость и память сервера; без них работают значения по умолчанию:"
+		echo "# скорость, память и профиль клиента; без них работают значения по умолчанию:"
 		echo "# https://github.com/MarselNet86/s3-boost/blob/main/docs/settings.md#настройки"
 		echo "# XDRIVE_SEGMENT_BYTES=1048576"
+		echo "# XRAY_XDRIVE_MIN_SEGMENT_BYTES=262144"
 		echo "# XDRIVE_CONCURRENCY=16"
 		echo "# XRAY_XDRIVE_WINDOW_BYTES=33554432"
+		echo "# XRAY_XDRIVE_S3_LANES=4"
+		echo "# CLIENT_PROFILE=mobile"
+		echo "# CLIENT_RU_DNS=localhost"
 	} >"$tmp"
 	chmod 600 "$tmp"
 	mv -f "$tmp" "$CONF"

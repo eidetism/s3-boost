@@ -65,10 +65,18 @@ bash <(curl -fsSL https://github.com/MarselNet86/s3-boost/releases/latest/downlo
 | `XRAY_XDRIVE_ORPHAN_SECONDS` | 5 | как часто сервер ищет сессии от прошлого запуска; 0 — не искать |
 | `XRAY_XDRIVE_WINDOW_SEGMENTS` | 256 | предел окна в сегментах |
 | `XRAY_XDRIVE_STALL_SECONDS` | 90 | окно полное, а клиент ничего не забирает: через столько секунд поток закрывается |
-| `XRAY_XDRIVE_NOACK_SECONDS` | 10 | клиент не удаляет прочитанное (Xray после v26.11.9): через столько секунд окно для потока выключается |
-| `XRAY_XDRIVE_PROBE_GET` | пусто | чтение следующего сегмента по имени вместо листинга. Пусто — только для VK; `1` — для любого хранилища; `0` — выключено |
-| `XRAY_XDRIVE_LIST_EVERY_MS` | 1000 | как часто при чтении по имени всё же делается листинг |
-| `SUB_PUBLISH` | `auto` | `false` — не класть подписки в бакет |
+| `XRAY_XDRIVE_NOACK_SECONDS` | 5 | клиент не удаляет прочитанное (Xray после v26.11.9): через столько секунд окно для потока выключается |
+| `XRAY_XDRIVE_PROBE_GET` | пусто | чтение следующего сегмента по имени (sliding-window) и `HEAD`-подтверждения окна вместо листинга. Пусто - только для VK; `1` - для любого хранилища; `0` - выключено |
+| `XRAY_XDRIVE_LIST_EVERY_MS` | 1000 | как часто при чтении по имени всё же делается листинг (`start-after`) |
+| `XRAY_XDRIVE_S3_LANES` | 4 | число параллельных транспортных пулов S3 на сервере (масштабирует соединения и убирает TCP HoL-блокировку) |
+| `XRAY_XDRIVE_MIN_SEGMENT_BYTES` | 262144 (256 КиБ) | стартовый размер сегмента при адаптивном разгоне до `XDRIVE_SEGMENT_BYTES`; `0` - фиксированный размер |
+| `XRAY_XDRIVE_S3_UNSIGNED_PAYLOAD` | `true` | `UNSIGNED-PAYLOAD` для HTTPS `PUT` (экономит CPU на SHA-256 сегментов) |
+| `XRAY_XDRIVE_S3_BATCH_DELETE` | `true` | пакетное удаление `POST ?delete` (`DeleteObjects`) для очисток и `discardLoop` |
+| `CLIENT_PROFILE` | `mobile` | профиль клиентской подписки Happ: `mobile` (безопасно для iOS 50 МБ RAM: `concurrency=10`, `mux=16`) или `desktop` (`concurrency=16`, `mux=8`, `segmentBytes=1MiB`) |
+| `CLIENT_XDRIVE_CONCURRENCY`, `CLIENT_MUX_CONCURRENCY` | по профилю | ручное переопределение параллельности XDRIVE и лимита потоков в одной mux-сессии клиента |
+| `CLIENT_TLS_FINGERPRINT` | `chrome` | uTLS-отпечаток клиента к бакету S3; пустая строка отключает |
+| `CLIENT_RU_DNS` | `localhost` | DNS для `.ru`-доменов и S3-эндпоинта в подписке: `localhost` (системный DNS оператора, работает в строгих белых списках) или `yandex` (DoH `77.88.8.8`) |
+| `SUB_PUBLISH` | `auto` | `false` - не класть подписки в бакет |
 
 ## Замеры
 

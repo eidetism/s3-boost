@@ -1,43 +1,645 @@
-diff --git a/transport/internet/xdrive/wal.go b/transport/internet/xdrive/wal.go
-index 99cbca4..9c40728 100644
---- a/transport/internet/xdrive/wal.go
-+++ b/transport/internet/xdrive/wal.go
-@@ -313,6 +313,8 @@ type walReader struct {
- 	discards  chan string
- 	wake      chan struct{}
- 	holeSince time.Time
-+	listedAt  time.Time
-+	probeOn   bool
+diff --git i/transport/internet/xdrive/s3.go w/transport/internet/xdrive/s3.go
+index 9577f225..af3ca991 100644
+--- i/transport/internet/xdrive/s3.go
++++ w/transport/internet/xdrive/s3.go
+@@ -15,6 +15,7 @@ import (
+ 	"strconv"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
  
- 	errMu sync.Mutex
- 	err   error
-@@ -329,6 +331,7 @@ func newWALReader(ctx context.Context, storage Storage, prefix string, p params,
- 		ch:      make(chan []byte, p.concurrency),
- 		wake:    make(chan struct{}, 1),
- 		done:    make(chan struct{}),
-+		probeOn: probeFor(storage),
- 	}
- 	if discard {
- 		r.discards = make(chan string, 4*p.concurrency)
-@@ -407,6 +410,9 @@ func (r *walReader) run() {
+ 	"github.com/xtls/xray-core/common/errors"
+@@ -36,6 +37,8 @@ type s3Shared struct {
+ 	region               string
+ 	accessKey, secretKey string
+ 	token                string
++	signingKey           atomic.Pointer[s3SigningKey]
++	noBatchDelete        atomic.Bool
  }
  
- func (r *walReader) poll() (advanced, eof bool, err error) {
-+	if r.probing() {
-+		return r.probe()
+ func s3Region(region string) string {
+@@ -143,7 +146,7 @@ func newS3Storage(streamSettings *internet.MemoryStreamConfig, c *Config) (*s3St
+ 	}
+ 	s := &s3Storage{
+ 		s3Shared: &s3Shared{
+-			conns:     newConnPool(c.Xmux, 0, newClient),
++			conns:     newConnPool(c.Xmux, s3LaneCount(), newClient),
+ 			base:      *base,
+ 			prefix:    strings.TrimSuffix(c.RemoteFolder, "/") + "/",
+ 			region:    s3Region(c.S3.Region),
+@@ -220,6 +223,10 @@ func (s *s3Storage) sign(req *http.Request, payloadHash string, now time.Time) {
+ 		headers = "content-type:" + contentType + "\n" + headers
+ 		signed = "content-type;" + signed
+ 	}
++	if contentMD5 := req.Header.Get("Content-MD5"); contentMD5 != "" {
++		headers = "content-md5:" + contentMD5 + "\n" + headers
++		signed = "content-md5;" + signed
 +	}
- 	listed, err := r.storage.List(r.ctx, r.prefix)
+ 	if s.token != "" {
+ 		req.Header.Set("X-Amz-Security-Token", s.token)
+ 		headers += "x-amz-security-token:" + strings.Join(strings.Fields(s.token), " ") + "\n"
+@@ -230,10 +237,7 @@ func (s *s3Storage) sign(req *http.Request, payloadHash string, now time.Time) {
+ 		headers + "\n" + signed + "\n" + payloadHash
+ 	scope := date + "/" + s.region + "/s3/aws4_request"
+ 	toSign := "AWS4-HMAC-SHA256\n" + stamp + "\n" + scope + "\n" + s3Hash([]byte(canonical))
+-	key := s3HMAC([]byte("AWS4"+s.secretKey), date)
+-	key = s3HMAC(key, s.region)
+-	key = s3HMAC(key, "s3")
+-	key = s3HMAC(key, "aws4_request")
++	key := s.deriveSigningKey(date)
+ 	req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+s.accessKey+"/"+scope+
+ 		", SignedHeaders="+signed+", Signature="+hex.EncodeToString(s3HMAC(key, toSign)))
+ }
+@@ -260,7 +264,11 @@ func (s *s3Storage) objectKey(name string) (string, error) {
+ 
+ // Retries use fresh signatures and hold a concurrency slot until the response body is read.
+ func (s *s3Storage) do(ctx context.Context, method, key string, query url.Values, body []byte) (int, []byte, error) {
+-	payloadHash := s3Hash(body)
++	return s.doHeaders(ctx, method, key, query, body, nil)
++}
++
++func (s *s3Storage) doHeaders(ctx context.Context, method, key string, query url.Values, body []byte, extraHeaders http.Header) (int, []byte, error) {
++	payloadHash := s.payloadHash(method, body)
+ 	backoff := driveInitialBackoff
+ 	var lastErr error
+ 	var retryAfter time.Duration
+@@ -281,7 +289,7 @@ func (s *s3Storage) do(ctx context.Context, method, key string, query url.Values
+ 			<-s.inflight
+ 			return 0, nil, err
+ 		}
+-		status, payload, after, err := s.attempt(ctx, method, key, query, body, payloadHash)
++		status, payload, after, err := s.attempt(ctx, method, key, query, body, payloadHash, extraHeaders)
+ 		<-s.inflight
+ 		if ctx.Err() != nil {
+ 			return 0, nil, ctx.Err()
+@@ -311,7 +319,7 @@ func retryS3Error(err error) bool {
+ 		stderrors.As(err, &op) || stderrors.As(err, &network) && network.Timeout()
+ }
+ 
+-func (s *s3Storage) attempt(ctx context.Context, method, key string, query url.Values, body []byte, hash string) (int, []byte, time.Duration, error) {
++func (s *s3Storage) attempt(ctx context.Context, method, key string, query url.Values, body []byte, hash string, extraHeaders http.Header) (int, []byte, time.Duration, error) {
+ 	req, err := http.NewRequestWithContext(ctx, method, s.target(key, query), bytes.NewReader(body))
  	if err != nil {
- 		return false, false, err
-diff --git a/transport/internet/xdrive/wal_probe.go b/transport/internet/xdrive/wal_probe.go
+ 		return 0, nil, 0, errors.New("failed to build S3 request")
+@@ -319,6 +327,11 @@ func (s *s3Storage) attempt(ctx context.Context, method, key string, query url.V
+ 	if method == http.MethodPut {
+ 		req.Header.Set("Content-Type", "application/octet-stream")
+ 	}
++	for k, vals := range extraHeaders {
++		for _, v := range vals {
++			req.Header.Set(k, v)
++		}
++	}
+ 	s.sign(req, hash, time.Now())
+ 	resp, err := s.client.Do(req)
+ 	if err != nil {
+@@ -421,10 +434,17 @@ type s3ListPage struct {
+ }
+ 
+ func (s *s3Storage) list(ctx context.Context, prefix, delimiter string, visit func(*s3ListPage) error) error {
++	return s.listAfter(ctx, prefix, delimiter, "", visit)
++}
++
++func (s *s3Storage) listAfter(ctx context.Context, prefix, delimiter, startAfter string, visit func(*s3ListPage) error) error {
+ 	query := url.Values{"list-type": {"2"}, "prefix": {prefix}, "max-keys": {"1000"}}
+ 	if delimiter != "" {
+ 		query.Set("delimiter", delimiter)
+ 	}
++	if startAfter != "" {
++		query.Set("start-after", startAfter)
++	}
+ 	seen := make(map[string]bool)
+ 	for {
+ 		status, payload, err := s.do(ctx, http.MethodGet, "", query, nil)
+@@ -461,16 +481,25 @@ func (s *s3Storage) list(ctx context.Context, prefix, delimiter string, visit fu
+ 		if !page.IsTruncated {
+ 			return nil
+ 		}
++		query.Del("start-after")
+ 		query.Set("continuation-token", page.NextContinuationToken)
+ 	}
+ }
+ 
+ func (s *s3Storage) List(ctx context.Context, prefix string) ([]Entry, error) {
++	return s.ListAfter(ctx, prefix, "")
++}
++
++func (s *s3Storage) ListAfter(ctx context.Context, prefix, startAfter string) ([]Entry, error) {
+ 	key, err := s.objectKey(prefix)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	key += "/"
++	afterKey := ""
++	if startAfter != "" {
++		afterKey = key + startAfter
++	}
+ 	seen := make(map[string]bool)
+ 	var entries []Entry
+ 	add := func(full string) {
+@@ -481,7 +510,7 @@ func (s *s3Storage) List(ctx context.Context, prefix string) ([]Entry, error) {
+ 			entries = append(entries, Entry{Name: name})
+ 		}
+ 	}
+-	err = s.list(ctx, key, "/", func(page *s3ListPage) error {
++	err = s.listAfter(ctx, key, "/", afterKey, func(page *s3ListPage) error {
+ 		for _, item := range page.Contents {
+ 			add(item.Key)
+ 		}
+@@ -504,21 +533,25 @@ func (s *s3Storage) deleteObject(ctx context.Context, key string) error {
+ 	return nil
+ }
+ 
+-// The trailing "/" prevents deleting streams/abcd when removing streams/abc.
++// Only session directories ("streams/<id>") need a recursive listing; single
++// objects (segments, markers, announcements) are deleted directly without a LIST.
+ func (s *s3Storage) Delete(ctx context.Context, name string) error {
+ 	key, err := s.objectKey(name)
+ 	if err != nil {
+ 		return err
+ 	}
+-	if err := s.deleteObject(ctx, key); err != nil {
+-		return err
++	session, ok := strings.CutPrefix(name, streamsDir+"/")
++	if !ok || strings.Contains(session, "/") {
++		return s.deleteObject(ctx, key)
+ 	}
+-	return s.list(ctx, key+"/", "", func(page *s3ListPage) error {
++	keys := []string{key}
++	if err := s.list(ctx, key+"/", "", func(page *s3ListPage) error {
+ 		for _, item := range page.Contents {
+-			if err := s.deleteObject(ctx, item.Key); err != nil {
+-				return err
+-			}
++			keys = append(keys, item.Key)
+ 		}
+ 		return nil
+-	})
++	}); err != nil {
++		return err
++	}
++	return s.deleteKeys(ctx, keys)
+ }
+diff --git i/transport/internet/xdrive/s3_boost.go w/transport/internet/xdrive/s3_boost.go
 new file mode 100644
-index 0000000..b30c184
+index 00000000..81c21bd8
 --- /dev/null
-+++ b/transport/internet/xdrive/wal_probe.go
-@@ -0,0 +1,129 @@
++++ w/transport/internet/xdrive/s3_boost.go
+@@ -0,0 +1,240 @@
 +package xdrive
 +
 +import (
++	"context"
++	"crypto/md5"
++	"encoding/base64"
++	"encoding/xml"
++	stderrors "errors"
++	"net/http"
++	"net/url"
++	"os"
++	"strings"
++	"sync/atomic"
++
++	"github.com/xtls/xray-core/common/errors"
++)
++
++const (
++	emptySHA256          = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
++	unsignedPayloadHash  = "UNSIGNED-PAYLOAD"
++	s3BatchDeleteMaxKeys = 1000
++	s3MaxLanes           = 16
++)
++
++var (
++	s3Lanes           = probeEnvInt("XRAY_XDRIVE_S3_LANES", 4)
++	s3UnsignedPayload = s3BoolEnv("XRAY_XDRIVE_S3_UNSIGNED_PAYLOAD", true)
++	s3BatchDelete     = s3BoolEnv("XRAY_XDRIVE_S3_BATCH_DELETE", true)
++	minSegmentBytes   = probeEnvInt("XRAY_XDRIVE_MIN_SEGMENT_BYTES", 256<<10)
++)
++
++func s3BoolEnv(name string, fallback bool) bool {
++	raw := strings.ToLower(strings.TrimSpace(os.Getenv(name)))
++	switch raw {
++	case "":
++		return fallback
++	case "0", "false", "off", "no":
++		return false
++	default:
++		return true
++	}
++}
++
++func s3LaneCount() int32 {
++	if s3Lanes <= 1 {
++		return 0
++	}
++	return int32(min(s3Lanes, s3MaxLanes))
++}
++
++type listAfterStorage interface {
++	ListAfter(ctx context.Context, prefix, startAfter string) ([]Entry, error)
++}
++
++type batchDeleter interface {
++	DeleteBatch(ctx context.Context, names []string) error
++}
++
++type s3SigningKey struct {
++	date string
++	key  []byte
++}
++
++func (s *s3Shared) deriveSigningKey(date string) []byte {
++	if cached := s.signingKey.Load(); cached != nil && cached.date == date {
++		return cached.key
++	}
++	key := s3HMAC([]byte("AWS4"+s.secretKey), date)
++	key = s3HMAC(key, s.region)
++	key = s3HMAC(key, "s3")
++	key = s3HMAC(key, "aws4_request")
++	s.signingKey.Store(&s3SigningKey{date: date, key: key})
++	return key
++}
++
++func (s *s3Storage) payloadHash(method string, body []byte) string {
++	if len(body) == 0 {
++		return emptySHA256
++	}
++	if method == http.MethodPut && s3UnsignedPayload && s.base.Scheme == "https" {
++		return unsignedPayloadHash
++	}
++	return s3Hash(body)
++}
++
++type s3DeleteRequest struct {
++	XMLName xml.Name         `xml:"Delete"`
++	Xmlns   string           `xml:"xmlns,attr"`
++	Quiet   bool             `xml:"Quiet"`
++	Objects []s3DeleteObject `xml:"Object"`
++}
++
++type s3DeleteObject struct {
++	Key string `xml:"Key"`
++}
++
++type s3DeleteResult struct {
++	XMLName xml.Name `xml:"DeleteResult"`
++	Errors  []struct {
++		Key     string `xml:"Key"`
++		Code    string `xml:"Code"`
++		Message string `xml:"Message"`
++	} `xml:"Error"`
++}
++
++var errBatchDeleteUnsupported = stderrors.New("S3 batch delete unsupported")
++
++func (s *s3Storage) DeleteBatch(ctx context.Context, names []string) error {
++	if len(names) == 0 {
++		return nil
++	}
++	if len(names) == 1 {
++		return s.Delete(ctx, names[0])
++	}
++	keys := make([]string, 0, len(names))
++	for _, name := range names {
++		key, err := s.objectKey(name)
++		if err != nil {
++			return err
++		}
++		keys = append(keys, key)
++	}
++	return s.deleteKeys(ctx, keys)
++}
++
++func (s *s3Storage) deleteKeys(ctx context.Context, keys []string) error {
++	if len(keys) == 0 {
++		return nil
++	}
++	if len(keys) == 1 || !s3BatchDelete || s.noBatchDelete.Load() {
++		return s.deleteKeysIndividually(ctx, keys)
++	}
++	for off := 0; off < len(keys); off += s3BatchDeleteMaxKeys {
++		chunk := keys[off:min(off+s3BatchDeleteMaxKeys, len(keys))]
++		if err := s.deleteBatchChunk(ctx, chunk); err != nil {
++			if stderrors.Is(err, errBatchDeleteUnsupported) {
++				s.noBatchDelete.Store(true)
++				return s.deleteKeysIndividually(ctx, keys[off:])
++			}
++			return err
++		}
++	}
++	return nil
++}
++
++func (s *s3Storage) deleteBatchChunk(ctx context.Context, keys []string) error {
++	reqBody := s3DeleteRequest{
++		Xmlns:   "http://s3.amazonaws.com/doc/2006-03-01/",
++		Quiet:   true,
++		Objects: make([]s3DeleteObject, len(keys)),
++	}
++	for i, key := range keys {
++		reqBody.Objects[i].Key = key
++	}
++	body, err := xml.Marshal(reqBody)
++	if err != nil {
++		return err
++	}
++	sum := md5.Sum(body)
++	headers := http.Header{
++		"Content-Type": {"application/xml"},
++		"Content-MD5":  {base64.StdEncoding.EncodeToString(sum[:])},
++	}
++	status, payload, err := s.doHeaders(ctx, http.MethodPost, "", url.Values{"delete": {""}}, body, headers)
++	if err != nil {
++		return err
++	}
++	switch status {
++	case http.StatusOK, http.StatusNoContent:
++		if len(payload) == 0 {
++			return nil
++		}
++		var result s3DeleteResult
++		if xml.Unmarshal(payload, &result) != nil {
++			return nil
++		}
++		for _, item := range result.Errors {
++			if item.Code != "" && item.Code != "NoSuchKey" && item.Code != "NotFound" {
++				return errors.New("S3 batch DELETE failed for ", item.Key, " (", item.Code, ")")
++			}
++		}
++		return nil
++	case http.StatusBadRequest, http.StatusMethodNotAllowed, http.StatusNotImplemented:
++		return errBatchDeleteUnsupported
++	default:
++		return s3ResponseError("POST ?delete", status, payload)
++	}
++}
++
++func (s *s3Storage) deleteKeysIndividually(ctx context.Context, keys []string) error {
++	for _, key := range keys {
++		if err := s.deleteObject(ctx, key); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++const adaptiveRampStreak = 2
++
++type adaptiveSegment struct {
++	minSeg     int
++	curSeg     int
++	fullStreak int
++}
++
++func newAdaptiveSegment(maxSeg int) adaptiveSegment {
++	minSeg := minSegmentBytes
++	if minSeg <= 0 || minSeg >= maxSeg {
++		return adaptiveSegment{minSeg: maxSeg, curSeg: maxSeg}
++	}
++	return adaptiveSegment{minSeg: minSeg, curSeg: minSeg}
++}
++
++func (a *adaptiveSegment) targetSeg(maxSeg int) int {
++	if a.curSeg <= 0 || a.curSeg > maxSeg {
++		return maxSeg
++	}
++	return a.curSeg
++}
++
++func (a *adaptiveSegment) onFullFlush(maxSeg int) {
++	if a.curSeg >= maxSeg {
++		return
++	}
++	a.fullStreak++
++	if a.fullStreak >= adaptiveRampStreak {
++		a.curSeg = min(a.curSeg*2, maxSeg)
++		a.fullStreak = 0
++	}
++}
++
++func (a *adaptiveSegment) onPartialFlush() {
++	a.fullStreak = 0
++	if a.minSeg > 0 && a.curSeg > a.minSeg {
++		a.curSeg = max(a.curSeg/2, a.minSeg)
++	}
++}
++
++var _ atomic.Bool
+diff --git i/transport/internet/xdrive/wal.go w/transport/internet/xdrive/wal.go
+index 99cbca49..11c3f749 100644
+--- i/transport/internet/xdrive/wal.go
++++ w/transport/internet/xdrive/wal.go
+@@ -92,18 +92,20 @@ type walWriter struct {
+ 	held     int
+ 	closed   bool
+ 	err      error
++	adaptiveSegment
+ }
+ 
+ func newWALWriter(ctx context.Context, storage Storage, prefix string, p params) *walWriter {
+ 	w := &walWriter{
+-		ctx:       ctx,
+-		storage:   storage,
+-		prefix:    prefix,
+-		params:    p,
+-		sem:       make(chan struct{}, p.concurrency),
+-		flushDone: make(chan struct{}),
+-		stop:      make(chan struct{}),
+-		failed:    make(chan struct{}),
++		ctx:             ctx,
++		storage:         storage,
++		prefix:          prefix,
++		params:          p,
++		sem:             make(chan struct{}, p.concurrency),
++		flushDone:       make(chan struct{}),
++		stop:            make(chan struct{}),
++		failed:          make(chan struct{}),
++		adaptiveSegment: newAdaptiveSegment(p.segmentBytes),
+ 	}
+ 	go w.flushLoop()
+ 	return w
+@@ -134,12 +136,19 @@ func (w *walWriter) writeUntil(p []byte, deadline, closing <-chan struct{}) (int
+ 		if isClosedChan(deadline) || isClosedChan(closing) {
+ 			return accepted, errWriteStopped
+ 		}
+-		n := min(len(p), w.segmentBytes-len(w.buf))
++		target := w.targetSeg(w.segmentBytes)
++		if len(w.buf) >= target {
++			if err := w.flushLocked(deadline, closing, false, true); err != nil {
++				return accepted, err
++			}
++			continue
++		}
++		n := min(len(p), target-len(w.buf))
+ 		w.buf = append(w.buf, p[:n]...)
+ 		accepted += n
+ 		p = p[n:]
+-		if len(w.buf) == w.segmentBytes {
+-			if err := w.flushLocked(deadline, closing, false); err != nil {
++		if len(w.buf) >= target {
++			if err := w.flushLocked(deadline, closing, false, true); err != nil {
+ 				return accepted, err
+ 			}
+ 		}
+@@ -161,7 +170,7 @@ func (w *walWriter) flushLoop() {
+ 		case <-ticker.C:
+ 			w.mu.Lock()
+ 			if !w.closed && w.err == nil && len(w.buf) > 0 && w.readyToFlush() {
+-				w.flushLocked(nil, w.stop, false)
++				w.flushLocked(nil, w.stop, false, false)
+ 			}
+ 			done := w.closed || w.err != nil
+ 			w.mu.Unlock()
+@@ -176,7 +185,11 @@ func (w *walWriter) readyToFlush() bool {
+ 	grew := len(w.buf) > w.lastSize
+ 	w.lastSize = len(w.buf)
+ 
+-	if grew && w.held < maxCoalescedTicks {
++	limit := maxCoalescedTicks
++	if len(w.sem) == 0 {
++		limit = 1
++	}
++	if grew && w.held < limit {
+ 		w.held++
+ 		return false
+ 	}
+@@ -186,7 +199,7 @@ func (w *walWriter) readyToFlush() bool {
+ 
+ // Wait for an upload permit outside w.mu so a slow store backs up writes
+ // without accumulating segments or blocking other state changes.
+-func (w *walWriter) flushLocked(deadline, closing <-chan struct{}, draining bool) error {
++func (w *walWriter) flushLocked(deadline, closing <-chan struct{}, draining, full bool) error {
+ 	if err := w.ctx.Err(); err != nil {
+ 		return err
+ 	}
+@@ -246,6 +259,11 @@ func (w *walWriter) flushLocked(deadline, closing <-chan struct{}, draining bool
+ 	w.seq++
+ 	w.buf = w.buf[:0]
+ 	w.lastSize, w.held = 0, 0
++	if full {
++		w.onFullFlush(w.segmentBytes)
++	} else {
++		w.onPartialFlush()
++	}
+ 
+ 	w.wg.Add(1)
+ 	go w.upload(seq, chunk)
+@@ -283,7 +301,7 @@ func (w *walWriter) Close() error {
+ 		<-w.flushDone
+ 
+ 		w.mu.Lock()
+-		w.flushLocked(nil, nil, true)
++		w.flushLocked(nil, nil, true, false)
+ 		w.mu.Unlock()
+ 		w.wg.Wait()
+ 
+@@ -312,7 +330,10 @@ type walReader struct {
+ 	ch        chan []byte
+ 	discards  chan string
+ 	wake      chan struct{}
+-	holeSince time.Time
++	holeSince  time.Time
++	listedAt   time.Time
++	probeOn    bool
++	probeDepth int
+ 
+ 	errMu sync.Mutex
+ 	err   error
+@@ -321,14 +342,20 @@ type walReader struct {
+ }
+ 
+ func newWALReader(ctx context.Context, storage Storage, prefix string, p params, discard bool) *walReader {
++	probeOn := probeFor(storage)
+ 	r := &walReader{
+-		ctx:     ctx,
+-		storage: storage,
+-		prefix:  prefix,
+-		params:  p,
+-		ch:      make(chan []byte, p.concurrency),
+-		wake:    make(chan struct{}, 1),
+-		done:    make(chan struct{}),
++		ctx:        ctx,
++		storage:    storage,
++		prefix:     prefix,
++		params:     p,
++		ch:         make(chan []byte, p.concurrency),
++		wake:       make(chan struct{}, 1),
++		done:       make(chan struct{}),
++		probeOn:    probeOn,
++		probeDepth: 1,
++	}
++	if probeOn {
++		r.listedAt = time.Now()
+ 	}
+ 	if discard {
+ 		r.discards = make(chan string, 4*p.concurrency)
+@@ -407,7 +434,15 @@ func (r *walReader) run() {
+ }
+ 
+ func (r *walReader) poll() (advanced, eof bool, err error) {
+-	listed, err := r.storage.List(r.ctx, r.prefix)
++	if r.probing() {
++		return r.probe()
++	}
++	var listed []Entry
++	if la, ok := r.storage.(listAfterStorage); ok && r.seq > 0 {
++		listed, err = la.ListAfter(r.ctx, r.prefix, fmt.Sprintf("%09d%s", r.seq-1, segSuffix))
++	} else {
++		listed, err = r.storage.List(r.ctx, r.prefix)
++	}
+ 	if err != nil {
+ 		return false, false, err
+ 	}
+@@ -580,12 +615,37 @@ func (r *walReader) discardLoop() {
+ 	var wg sync.WaitGroup
+ 	defer wg.Wait()
+ 
++	bd, hasBatch := r.storage.(batchDeleter)
+ 	sem := make(chan struct{}, r.concurrency)
+ 	for {
+ 		select {
+ 		case <-r.ctx.Done():
+ 			return
+ 		case name := <-r.discards:
++			if hasBatch {
++				batch := []string{name}
++				for len(batch) < 64 {
++					select {
++					case more := <-r.discards:
++						batch = append(batch, more)
++					default:
++						goto sendBatch
++					}
++				}
++			sendBatch:
++				select {
++				case sem <- struct{}{}:
++				case <-r.ctx.Done():
++					return
++				}
++				wg.Add(1)
++				go func(batch []string) {
++					defer wg.Done()
++					defer func() { <-sem }()
++					bd.DeleteBatch(r.ctx, batch)
++				}(batch)
++				continue
++			}
+ 			select {
+ 			case sem <- struct{}{}:
+ 			case <-r.ctx.Done():
+diff --git i/transport/internet/xdrive/wal_probe.go w/transport/internet/xdrive/wal_probe.go
+new file mode 100644
+index 00000000..59617600
+--- /dev/null
++++ w/transport/internet/xdrive/wal_probe.go
+@@ -0,0 +1,169 @@
++package xdrive
++
++import (
++	"context"
 +	"os"
 +	"strconv"
 +	"strings"
@@ -48,9 +650,9 @@ index 0000000..b30c184
 +// A walReader learns of new segments from a listing, and on some storages a
 +// listing takes several times longer than a read (VK Object Storage: 0.3-1.4 s
 +// against 0.2 s from Poland). The reader knows the name of the segment it waits
-+// for, so between listings it reads that name directly. A listing still runs
-+// every probeListEvery: only a listing shows end and failure markers and
-+// segments past a hole. Peers need no change, the objects are the same.
++// for, so between listings it reads that name directly using a sliding-window
++// prefetch pipeline. A listing still runs every probeListEvery: only a listing
++// shows end and failure markers and segments past a hole. Peers need no change.
 +//
 +// Reads that find nothing are not free everywhere: Yandex and MWS bill every
 +// GET, 404 included. So by default only VK Object Storage probes;
@@ -96,79 +698,118 @@ index 0000000..b30c184
 +	return true
 +}
 +
-+// probe reads the next segment by name and, once it is there, the ones after
-+// it in parallel, as a listing would have found them. A failed read is not a
-+// failed stream: the next poll lists, and the listing decides
++type probeResult struct {
++	seq   int64
++	chunk []byte
++	err   error
++}
++
++// probe reads segments by name using a continuous sliding-window prefetch
++// pipeline: r.seq is delivered as soon as it arrives without waiting for
++// speculative GETs ahead of it.
 +func (r *walReader) probe() (advanced, eof bool, err error) {
-+	for {
-+		n := 1
-+		if advanced {
-+			n = r.concurrency
-+		}
-+		chunks, found := r.readNext(n)
-+		if found < 0 {
-+			r.listedAt = time.Time{}
-+			return advanced, false, nil
-+		}
-+		for _, chunk := range chunks[:found] {
-+			select {
-+			case r.ch <- chunk:
-+			case <-r.ctx.Done():
-+				return advanced, true, nil
-+			}
-+			r.queueDiscard(objectName(r.prefix, r.seq, segSuffix))
-+			r.seq++
-+			advanced = true
-+		}
-+		if found < n {
-+			return advanced, false, nil
-+		}
++	depth := max(r.probeDepth, 1)
++	if depth > r.concurrency {
++		depth = r.concurrency
 +	}
-+}
 +
-+// readNext reads n segments from r.seq on and says how many of them in a row
-+// are there, or -1 when a read failed for another reason than a missing object
-+func (r *walReader) readNext(n int) ([][]byte, int) {
-+	chunks := make([][]byte, n)
-+	failures := make([]error, n)
++	probeCtx, cancel := context.WithCancel(r.ctx)
 +	var wg sync.WaitGroup
-+	for i := range n {
-+		wg.Add(1)
-+		go func(i int) {
-+			defer wg.Done()
-+			chunks[i], failures[i] = r.storage.Get(r.ctx, objectName(r.prefix, r.seq+int64(i), segSuffix))
-+		}(i)
-+	}
-+	wg.Wait()
++	defer func() {
++		cancel()
++		wg.Wait()
++	}()
 +
-+	for i := range n {
-+		switch failures[i] {
-+		case nil:
-+			if len(chunks[i]) == 0 {
-+				return chunks, i
++	results := make(chan probeResult, r.concurrency)
++	ready := make(map[int64]probeResult)
++	nextLaunch := r.seq
++	inflight := 0
++	missAt := int64(-1)
++	hits := 0
++
++	launch := func() {
++		for inflight < r.concurrency && nextLaunch < r.seq+int64(depth) {
++			if missAt >= 0 && nextLaunch >= missAt {
++				return
 +			}
-+			if len(chunks[i]) > maxSegmentBytes {
-+				if i == 0 {
-+					return nil, -1
++			seq := nextLaunch
++			nextLaunch++
++			inflight++
++			wg.Add(1)
++			go func(seq int64) {
++				defer wg.Done()
++				chunk, err := r.storage.Get(probeCtx, objectName(r.prefix, seq, segSuffix))
++				select {
++				case results <- probeResult{seq: seq, chunk: chunk, err: err}:
++				case <-probeCtx.Done():
 +				}
-+				return chunks, i
-+			}
-+		case errNotFound:
-+			return chunks, i
-+		default:
-+			if i == 0 {
-+				return nil, -1
-+			}
-+			return chunks, i
++			}(seq)
 +		}
 +	}
-+	return chunks, n
++
++	launch()
++	for inflight > 0 {
++		select {
++		case <-r.ctx.Done():
++			return advanced, true, nil
++		case res := <-results:
++			inflight--
++			if res.err != nil || len(res.chunk) == 0 || len(res.chunk) > maxSegmentBytes {
++				if missAt < 0 || res.seq < missAt {
++					missAt = res.seq
++				}
++			}
++			ready[res.seq] = res
++		}
++
++		for {
++			res, ok := ready[r.seq]
++			if !ok {
++				break
++			}
++			delete(ready, r.seq)
++			switch {
++			case res.err == nil && len(res.chunk) > 0 && len(res.chunk) <= maxSegmentBytes:
++				select {
++				case r.ch <- res.chunk:
++				case <-r.ctx.Done():
++					return advanced, true, nil
++				}
++				r.queueDiscard(objectName(r.prefix, r.seq, segSuffix))
++				r.seq++
++				r.holeSince = time.Time{}
++				advanced = true
++				hits++
++				if depth < r.concurrency {
++					depth = min(depth*2, r.concurrency)
++				}
++				launch()
++			case res.err == errNotFound || (res.err == nil && len(res.chunk) == 0):
++				if hits == 0 {
++					r.probeDepth = 1
++				} else {
++					r.probeDepth = max(depth/2, 1)
++				}
++				return advanced, false, nil
++			default:
++				r.probeDepth = 1
++				r.listedAt = time.Time{}
++				return advanced, false, nil
++			}
++		}
++	}
++	if hits == 0 {
++		r.probeDepth = 1
++	} else {
++		r.probeDepth = depth
++	}
++	return advanced, false, nil
 +}
-diff --git a/transport/internet/xdrive/wal_probe_test.go b/transport/internet/xdrive/wal_probe_test.go
+diff --git i/transport/internet/xdrive/wal_probe_test.go w/transport/internet/xdrive/wal_probe_test.go
 new file mode 100644
-index 0000000..ed97adb
+index 00000000..5121713e
 --- /dev/null
-+++ b/transport/internet/xdrive/wal_probe_test.go
++++ w/transport/internet/xdrive/wal_probe_test.go
 @@ -0,0 +1,202 @@
 +package xdrive
 +
